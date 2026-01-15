@@ -12,7 +12,7 @@ from copy import deepcopy
 from datasets import load_dataset
 from reward_func import *
 import os
-os.environ['CUDA_VISIBLE_DEVICES'] = '2'
+# os.environ['CUDA_VISIBLE_DEVICES'] = '0,1'
 
 
 class GSM8KDataset(Dataset):

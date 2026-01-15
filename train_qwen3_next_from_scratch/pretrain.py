@@ -1,21 +1,27 @@
+import os
+# ⚠️ 重要：必须在导入 torch 之前设置 CUDA_VISIBLE_DEVICES
+# 设置后，物理 GPU 1 会被映射为逻辑 GPU 0
+# os.environ['CUDA_VISIBLE_DEVICES'] = '1'
+
+import logging
+# 禁用终端日志输出，只保留 TensorBoard 记录
+logging.getLogger().setLevel(logging.CRITICAL)  # 只显示 CRITICAL 级别日志
+# 移除所有 console handler
+for handler in logging.root.handlers[:]:
+    if isinstance(handler, logging.StreamHandler):
+        logging.root.removeHandler(handler)
+
 import math
-from typing import List, Optional, Tuple, Union
 import torch
 import torch.nn.functional as F
-import torch.utils.checkpoint
 from torch import nn
-import os
-import pandas as pd
 
-from torch.utils.data import IterableDataset, Dataset
-import json
-import numpy as np
-from transformers import  PreTrainedModel
+from torch.utils.data import Dataset
+from transformers import PreTrainedModel
 from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers import PretrainedConfig
-from transformers import Trainer, TrainingArguments, AutoModelForCausalLM, AutoTokenizer, DefaultDataCollator, DataCollatorForTokenClassification, AutoConfig
-from dataset import SFTDataset, LLMDataset
-
+from transformers import Trainer, TrainingArguments, AutoTokenizer, DefaultDataCollator
+from dataset import LLMDataset
 
 class RMSNorm(nn.Module):
     def __init__(self, hidden_size, eps=1e-6):
@@ -29,7 +35,7 @@ class RMSNorm(nn.Module):
         variance = hidden_states.pow(2).mean(-1, keepdim=True)
         hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
         return self.weight * hidden_states.float()
-    
+
 def rotate_half(x: torch.Tensor):
     x1, x2 = x.chunk(2, dim=-1)
     return torch.cat((-x2, x1), dim=-1)
@@ -70,12 +76,12 @@ class RotaryEmbedding(nn.Module):
         cos = self.cos_cached[:k.shape[1], :].unsqueeze(0)
         sin = self.sin_cached[:k.shape[1], :].unsqueeze(0)
         return apply_rotate_pos_emb(q, k, cos, sin)
-    
+
 
 def l2norm(x: torch.FloatTensor, dim: int = -1, eps: float = 1e-6):
     inv_norm = torch.rsqrt((x * x).sum(dim=dim, keepdim=True) + eps)
     return x * inv_norm
-    
+
 def repeat_kv(hidden_states: torch.Tensor, n_rep: int):
     
     batch, slen, num_key_value_heads, head_dim = hidden_states.shape
@@ -217,8 +223,6 @@ class DynamicCache:
         
         self.key_cache = [None for _ in range(config.n_layers)]
         self.value_cache = [None for _ in range(config.n_layers)]
-    
-
 
 
 class GatedDeltaNet(nn.Module):
@@ -387,10 +391,8 @@ class GatedDeltaNet(nn.Module):
         core_attn_out = core_attn_out * z
         output = self.out_proj(core_attn_out)
         return output
-        
-        
 
-    
+
 class MLP(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -421,7 +423,7 @@ def load_balancing_loss_func(
     router_prob_per_expert = torch.mean(routing_weights, dim=0)
     overall_loss = torch.sum(tokens_per_expert * router_prob_per_expert.unsqueeze(0))
     return overall_loss * num_experts
-    
+
 class Gating(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -441,7 +443,7 @@ class Gating(nn.Module):
         gate_logit = logits.view(-1, self.expert_num)
         
         return sparse_logits, indices, gate_logit
-    
+
 class Expert(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -483,8 +485,7 @@ class MoE(nn.Module):
                 
         
         return final_outputs, gate_logit
-        
-        
+
 
 class DecoderLayer(nn.Module):
     def __init__(self, config, layer_idx):
@@ -539,8 +540,8 @@ class DecoderLayer(nn.Module):
             hidden_states, gate_logit = self.moe(hidden_states)
         outputs = residual + hidden_states
         return outputs, gate_logit
-   
-   
+
+
 class Config(PretrainedConfig):
     model_type = "moe_model"
     
@@ -592,7 +593,7 @@ class Config(PretrainedConfig):
         self.output_router_logits = output_router_logits
         self.aux_loss_coef = aux_loss_coef
         super().__init__(**kwargs)
-         
+
 
 class LLM(PreTrainedModel):
     config_class = Config
@@ -635,12 +636,12 @@ class LLM(PreTrainedModel):
         
         all_router_logits = () if self.config.output_router_logits else None
        
-        hidden_states = self.tokon_embeddings(input_ids) 
-        hidden_states = self.dropout(hidden_states)  
-        for idx, layer in enumerate(self.layers):
-            hidden_states, gate_logit = layer(hidden_states, attention_mask = attention_mask, cache_params=cache_params)
+        hidden_states = self.tokon_embeddings(input_ids)
+        hidden_states = self.dropout(hidden_states)
+        for layer in self.layers:
+            hidden_states, gate_logit = layer(hidden_states, attention_mask=attention_mask, cache_params=cache_params)
             if gate_logit is not None:
-                all_router_logits += (gate_logit, )  
+                all_router_logits += (gate_logit,)  
 
         hidden_states = self.norm(hidden_states) 
         
@@ -707,8 +708,8 @@ class LLM(PreTrainedModel):
 
         if not stream:  
             yield input_ids[:, s:]  
-               
-if __name__ == '__main__':   
+
+if __name__ == '__main__':
 
     config = Config()
     model = LLM(config)
@@ -716,24 +717,46 @@ if __name__ == '__main__':
 
     data_collator = DefaultDataCollator()
     tokenizer = AutoTokenizer.from_pretrained("./tokenizer", use_fast=True)
-    args = TrainingArguments(output_dir='./result_pretrain', 
-                            num_train_epochs=1, 
-                            do_train=True, 
-                            per_device_train_batch_size=128,
-                            gradient_accumulation_steps=2,
-                            # max_steps=15000,
-                            logging_steps=1,
-                            report_to='tensorboard',
-                            save_total_limit=5,
-                            save_steps=500,
-                            bf16=True,
-                            learning_rate=2e-4,
-                            lr_scheduler_type='cosine',
-                            dataloader_num_workers=8,
-                            dataloader_pin_memory=True,
-                            save_safetensors=False)          
+    args = TrainingArguments(
+        output_dir='./result_pretrain',
+        num_train_epochs=1,
+        do_train=True,
+        per_device_train_batch_size=32,
+        gradient_accumulation_steps=8,
+        # TensorBoard 配置
+        report_to='tensorboard',  # 启用 TensorBoard
+        logging_dir='./result_pretrain/runs',  # TensorBoard 日志目录（可选，默认在 output_dir/runs）
+        logging_strategy='steps',  # 'steps' | 'epoch' | 'no'
+        logging_steps=1,  # 每多少步记录一次（当 logging_strategy='steps' 时）
+        logging_first_step=True,  # 是否记录第一步
+        logging_nan_inf_filter=True,  # 过滤 nan/inf 值，避免破坏 TensorBoard 图表
+        log_level='critical',  # 日志级别：设置为 critical 以禁用大部分终端输出
+        # 保存配置
+        save_total_limit=5,
+        save_steps=1000,
+        # 混合精度训练配置 - 使用bfloat16
+        # bf16=True,  # A100/H100显卡专用，训练更稳定
+        # bf16=False,  # 如需使用float16，请将fp16改为True
+        fp16=True,
+        learning_rate=2e-4,
+        lr_scheduler_type='cosine',
+        dataloader_num_workers=4,
+        dataloader_pin_memory=True,
+        save_safetensors=False,
+    )
     dataset = LLMDataset('./pretrain.jsonl', tokenizer=tokenizer, max_seq_len=512)
-    trainer = Trainer(model=model, args=args, train_dataset=dataset, tokenizer=tokenizer, data_collator=data_collator)
+    trainer = Trainer(
+        model=model,
+        args=args,
+        train_dataset=dataset,
+        tokenizer=tokenizer,
+        data_collator=data_collator,
+    )
+    
+    # 禁用 Transformers 库的日志输出（但保留 TensorBoard 记录）
+    import transformers
+    transformers.logging.set_verbosity_error()  # 只显示 ERROR 级别日志
+    
     # 如果是初次训练resume_from_checkpoint为false，接着checkpoint继续训练，为True
     trainer.train(resume_from_checkpoint=False)
     trainer.save_model('./saves/pretrain')

@@ -104,7 +104,7 @@ class MLA(nn.Module):
     def forward(self, x, start_pos: int, mask=None):
         
         bs, seq_len, _ = x.shape
-        end_pos = start_pos + seqlen
+        end_pos = start_pos + seq_len
         q = self.wq_a(x)  # [bs, seq_len, q_lora_rank]
         q = self.q_norm(q) # [bs, seq_len, q_lora_rank]
         q = self.wq_b(q) # [bs, seq_len, n_heads * qk_head_dim]
